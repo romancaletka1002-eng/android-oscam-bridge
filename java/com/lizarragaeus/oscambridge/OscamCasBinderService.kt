@@ -292,7 +292,7 @@ open class OscamCasBinderService : Service(), OscamNativeBridge.NativeCallback {
                 CiModuleEmulator.start(applicationContext, config)
 
                 val caidIntArray = config.caids.toIntArray()
-                val initOk = OscamNativeBridge.nativeInitEx(
+        
                 val initOk = OscamNativeBridge.nativeInitFull(
                     primary.host,
                     primary.port,
