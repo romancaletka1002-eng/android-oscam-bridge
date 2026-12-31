@@ -1,8 +1,3 @@
----
-
-### 2. `bridge/NewcamdClient.cpp`
-
-```cpp
 // bridge/NewcamdClient.cpp
 //
 // Newcamd (v5.25) Protocol Client implementation for Android TV CAS Bridge.
@@ -107,7 +102,6 @@ static const uint8_t P_TABLE[] = {
     16,  7, 20, 21, 29, 12, 28, 17,  1, 15, 23, 26,  5, 18, 31, 10,
      2,  8, 24, 14, 32, 27,  3,  9, 19, 13, 30,  6, 22, 11,  4, 25
 };
-
 static uint64_t permute(uint64_t in, const uint8_t* table, int n) {
     uint64_t res = 0;
     for (int i = 0; i < n; ++i) {
@@ -285,9 +279,6 @@ bool NewcamdClient::sendEcm(uint16_t serviceId, uint16_t caid, uint32_t provider
     std::lock_guard<std::mutex> lock(socketMutex_);
     if (activeSocketFd_ < 0) return false;
 
-    // Newcamd ECM packet:
-    // Header (3 bytes): [Length MSB, Length LSB, Opcode: 0x80 (even) or 0x81 (odd)]
-    // Payload: ECM bytes padded to multiple of 8
     uint8_t opcode = (ecmData[0] == 0x81) ? 0x81 : 0x80;
     size_t payloadLen = length;
     size_t paddedLen = (payloadLen + 7) & ~7;
@@ -299,264 +290,291 @@ bool NewcamdClient::sendEcm(uint16_t serviceId, uint16_t caid, uint32_t provider
 
     std::memcpy(&packet[3], ecmData, length);
 
-    // Encrypt payload with 3DES session key
     for (size_t offset = 3; offset < packet.size(); offset += 8) {
-des3Crypt(&packet[offset], &packet[offset], sessionKey_, false);
+        des3Crypt(&packet[offset], &packet[offset], sessionKey_, false);
+    }
+
+    return writeFull(activeSocketFd_, packet.data(), packet.size());
 }
-return writeFull(activeSocketFd_, packet.data(), packet.size());
-}
+
 bool NewcamdClient::readFull(int socketFd, uint8_t* buffer, size_t count) {
-size_t total = 0;
-while (total < count) {
+    size_t total = 0;
+    while (total < count) {
 #ifdef _WIN32
-int bytes = recv(socketFd, (char*)buffer + total, (int)(count - total), 0);
+        int bytes = recv(socketFd, (char*)buffer + total, (int)(count - total), 0);
 #else
-ssize_t bytes = read(socketFd, buffer + total, count - total);
+        ssize_t bytes = read(socketFd, buffer + total, count - total);
 #endif
-if (bytes <= 0) {
-return false;
+        if (bytes <= 0) {
+            return false;
+        }
+        total += bytes;
+    }
+    return true;
 }
-total += bytes;
-}
-return true;
-}
+
 bool NewcamdClient::writeFull(int socketFd, const uint8_t* buffer, size_t count) {
-size_t total = 0;
-while (total < count) {
+    size_t total = 0;
+    while (total < count) {
 #ifdef _WIN32
-int bytes = send(socketFd, (const char*)buffer + total, (int)(count - total), 0);
+        int bytes = send(socketFd, (const char*)buffer + total, (int)(count - total), 0);
 #else
-ssize_t bytes = write(socketFd, buffer + total, count - total);
+        ssize_t bytes = write(socketFd, buffer + total, count - total);
 #endif
-if (bytes <= 0) {
-return false;
+        if (bytes <= 0) {
+            return false;
+        }
+        total += bytes;
+    }
+    return true;
 }
-total += bytes;
-}
-return true;
-}
+
 bool NewcamdClient::connectAndLogin(int& socketFd) {
-struct addrinfo hints{}, *res = nullptr;
-hints.ai_family = AF_INET;
-hints.ai_socktype = SOCK_STREAM;
-std::string portStr = std::to_string(config_.port);
-if (getaddrinfo(config_.host.c_str(), portStr.c_str(), &hints, &res) != 0 || !res) {
-BRIDGE_LOGE("Newcamd: Could not resolve host %s", config_.host.c_str());
-return false;
-}
-socketFd = (int)socket(res->ai_family, res->ai_socktype, res->ai_protocol);
-if (socketFd < 0) {
-freeaddrinfo(res);
-return false;
-}
-// Set non-blocking for connect timeout
-#ifndef WIN32
-struct timeval tv{};tv.tv_sec = config.connectTimeoutSec;
-setsockopt(socketFd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-setsockopt(socketFd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    struct addrinfo hints{}, *res = nullptr;
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+
+    std::string portStr = std::to_string(config_.port);
+    if (getaddrinfo(config_.host.c_str(), portStr.c_str(), &hints, &res) != 0 || !res) {
+        BRIDGE_LOGE("Newcamd: Could not resolve host %s", config_.host.c_str());
+        return false;
+    }
+
+    socketFd = (int)socket(res->ai_family, res->ai_socktype, res->ai_protocol);
+    if (socketFd < 0) {
+        freeaddrinfo(res);
+        return false;
+    }
+
+#ifndef _WIN32
+    struct timeval tv{};
+    tv.tv_sec = config_.connectTimeoutSec;
+    setsockopt(socketFd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(socketFd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 #endif
-if (connect(socketFd, res->ai_addr, (socklen_t)res->ai_addrlen) != 0) {
-freeaddrinfo(res);
+
+    if (connect(socketFd, res->ai_addr, (socklen_t)res->ai_addrlen) != 0) {
+        freeaddrinfo(res);
 #ifdef _WIN32
-closesocket(socketFd);
+        closesocket(socketFd);
 #else
-close(socketFd);
+        close(socketFd);
 #endif
-socketFd = -1;
-return false;
+        socketFd = -1;
+        return false;
+    }
+    freeaddrinfo(res);
+
+    int nodelay = 1;
+    setsockopt(socketFd, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
+    int keepalive = 1;
+    setsockopt(socketFd, SOL_SOCKET, SO_KEEPALIVE, reinterpret_cast<const char*>(&keepalive), sizeof(keepalive));
+
+    uint8_t serverRandomKey[14];
+    if (!readFull(socketFd, serverRandomKey, 14)) {
+        BRIDGE_LOGE("Newcamd: Handshake failed: could not read server key");
+        return false;
+    }
+
+    for (int i = 0; i < 14; ++i) {
+        sessionKey_[i] = config_.desKey[i] ^ serverRandomKey[i];
+    }
+    sessionKey_[14] = sessionKey_[0];
+    sessionKey_[15] = sessionKey_[1];
+
+    std::string user = config_.user;
+    std::string pass = config_.password;
+
+    std::vector<uint8_t> loginPayload;
+    loginPayload.insert(loginPayload.end(), user.begin(), user.end());
+    loginPayload.push_back(0);
+    loginPayload.insert(loginPayload.end(), pass.begin(), pass.end());
+    loginPayload.push_back(0);
+
+    size_t padLen = (loginPayload.size() + 7) & ~7;
+    loginPayload.resize(padLen, 0);
+
+    std::vector<uint8_t> loginPacket(3 + padLen, 0);
+    loginPacket[0] = (uint8_t)((padLen + 1) >> 8);
+    loginPacket[1] = (uint8_t)((padLen + 1) & 0xFF);
+    loginPacket[2] = 0xE0;
+    std::memcpy(&loginPacket[3], loginPayload.data(), loginPayload.size());
+
+    for (size_t offset = 3; offset < loginPacket.size(); offset += 8) {
+        des3Crypt(&loginPacket[offset], &loginPacket[offset], sessionKey_, false);
+    }
+
+    if (!writeFull(socketFd, loginPacket.data(), loginPacket.size())) {
+        BRIDGE_LOGE("Newcamd: Failed to transmit login packet");
+        return false;
+    }
+    uint8_t ackHeader[3];
+    if (!readFull(socketFd, ackHeader, 3)) {
+        BRIDGE_LOGE("Newcamd: Failed to read login response header");
+        return false;
+    }
+
+    size_t ackLen = (((size_t)ackHeader[0]) << 8) | ackHeader[1];
+    if (ackLen < 1 || ackLen > 512) {
+        BRIDGE_LOGE("Newcamd: Invalid login ACK length %zu", ackLen);
+        return false;
+    }
+
+    std::vector<uint8_t> ackPayload(ackLen - 1);
+    if (!readFull(socketFd, ackPayload.data(), ackPayload.size())) {
+        return false;
+    }
+
+    for (size_t offset = 0; offset + 8 <= ackPayload.size(); offset += 8) {
+        des3Crypt(&ackPayload[offset], &ackPayload[offset], sessionKey_, true);
+    }
+
+    uint8_t op = ackHeader[2];
+    if (op == 0xE1) {
+        uint16_t caid = config_.caid;
+        if (ackPayload.size() >= 4) {
+            caid = (((uint16_t)ackPayload[2]) << 8) | ackPayload[3];
+        }
+        BRIDGE_LOGI("Newcamd: Successfully authenticated! CAID: 0x%04X", caid);
+        if (callbacks_.onLoginSuccess) {
+            callbacks_.onLoginSuccess(caid, {});
+        }
+        return true;
+    } else {
+        BRIDGE_LOGE("Newcamd: Login rejected by server (Opcode 0x%02X)", op);
+        return false;
+    }
 }
-freeaddrinfo(res);
-int nodelay = 1;
-setsockopt(socketFd, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
-int keepalive = 1;
-setsockopt(socketFd, SOL_SOCKET, SO_KEEPALIVE, reinterpret_cast<const char*>(&keepalive), sizeof(keepalive));
-// Step 1: Read 14-byte random key initialization vector from Newcamd server
-uint8_t serverRandomKey[14];
-if (!readFull(socketFd, serverRandomKey, 14)) {
-BRIDGE_LOGE("Newcamd: Handshake failed: could not read server key");
-return false;
-}
-// Step 2: Derive 16-byte session key from client DES key and server random key
-for (int i = 0; i < 14; ++i) {
-sessionKey_[i] = config_.desKey[i] ^ serverRandomKey[i];
-}
-sessionKey_[14] = sessionKey_[0];
-sessionKey_[15] = sessionKey_[1];
-// Step 3: Transmit MSG_CLIENT_2_SERVER_LOGIN (0xE0)
-std::string user = config_.user;
-std::string pass = config_.password;
-std::vector<uint8_t> loginPayload;
-loginPayload.insert(loginPayload.end(), user.begin(), user.end());
-loginPayload.push_back(0); // Null terminator
-loginPayload.insert(loginPayload.end(), pass.begin(), pass.end());
-loginPayload.push_back(0); // Null terminator
-size_t padLen = (loginPayload.size() + 7) & ~7;
-loginPayload.resize(padLen, 0);
-std::vector<uint8_t> loginPacket(3 + padLen, 0);
-loginPacket[0] = (uint8_t)((padLen + 1) >> 8);
-loginPacket[1] = (uint8_t)((padLen + 1) & 0xFF);
-loginPacket[2] = 0xE0; // LOGIN
-std::memcpy(&loginPacket[3], loginPayload.data(), loginPayload.size());
-// Encrypt login packet with session key
-for (size_t offset = 3; offset < loginPacket.size(); offset += 8) {
-des3Crypt(&loginPacket[offset], &loginPacket[offset], sessionKey_, false);
-}
-if (!writeFull(socketFd, loginPacket.data(), loginPacket.size())) {
-BRIDGE_LOGE("Newcamd: Failed to transmit login packet");
-return false;
-}
-// Step 4: Receive Login ACK response (0xE1)
-uint8_t ackHeader[3];
-if (!readFull(socketFd, ackHeader, 3)) {
-BRIDGE_LOGE("Newcamd: Failed to read login response header");
-return false;
-}
-size_t ackLen = (((size_t)ackHeader[0]) << 8) | ackHeader[1];
-if (ackLen < 1 || ackLen > 512) {
-BRIDGE_LOGE("Newcamd: Invalid login ACK length %zu", ackLen);
-return false;
-}
-std::vector<uint8_t> ackPayload(ackLen - 1);
-if (!readFull(socketFd, ackPayload.data(), ackPayload.size())) {
-return false;
-}
-// Decrypt login ACK
-for (size_t offset = 0; offset + 8 <= ackPayload.size(); offset += 8) {
-des3Crypt(&ackPayload[offset], &ackPayload[offset], sessionKey_, true);
-}
-uint8_t op = ackHeader[2];
-if (op == 0xE1) { // LOGIN_ACK
-uint16_t caid = config_.caid;
-if (ackPayload.size() >= 4) {
-caid = (((uint16_t)ackPayload[2]) << 8) | ackPayload[3];
-}
-BRIDGE_LOGI("Newcamd: Successfully authenticated! CAID: 0x%04X", caid);
-if (callbacks_.onLoginSuccess) {
-callbacks_.onLoginSuccess(caid, {});
-}
-return true;
-} else {
-BRIDGE_LOGE("Newcamd: Login rejected by server (Opcode 0x%02X)", op);
-return false;
-}
-}
+
 void NewcamdClient::workerLoop() {
-while (running_.load()) {
-int socketFd = -1;
-BRIDGE_LOGI("Newcamd: Connecting to %s:%u...", config_.host.c_str(), config_.port);
-if (!connectAndLogin(socketFd)) {
-if (socketFd >= 0) {
-#ifdef WIN32
-closesocket(socketFd);
-#else
-close(socketFd);
-#endif
-}
-if (callbacks.onError) {
-callbacks_.onError("Connection or authentication failed");
-}
-std::this_thread::sleep_for(std::chrono::milliseconds(config_.reconnectIntervalMs));
-continue;
-}
-{
-std::lock_guardstd::mutex lock(socketMutex_);
-activeSocketFd_ = socketFd;
-connected_ = true;
-}
-if (callbacks_.onConnectionChanged) {
-callbacks_.onConnectionChanged(true);
-}
-// Receive loop
-auto lastKeepalive = std::chrono::steady_clock::now();
-while (running_.load() && connected_.load()) {
-uint8_t header[3];
-if (!readFull(socketFd, header, 3)) {
-BRIDGE_LOGW("Newcamd: Socket connection lost");
-break;
-}
-size_t payloadLen = (((size_t)header[0]) << 8) | header[1];
-if (payloadLen == 0 || payloadLen > 1024) {
-BRIDGE_LOGW("Newcamd: Malformed packet length %zu", payloadLen);
-break;
-}
-std::vector<uint8_t> payload(payloadLen - 1);
-if (!readFull(socketFd, payload.data(), payload.size())) {
-break;
-}
-// Decrypt payload
-for (size_t offset = 0; offset + 8 <= payload.size(); offset += 8) {
-des3Crypt(&payload[offset], &payload[offset], sessionKey_, true);
-}
-uint8_t opcode = header[2];
-if ((opcode == 0x80 || opcode == 0x81) && payload.size() >= 16) {
-// Control Word received!
-// 16 bytes: 8 bytes Even CW, 8 bytes Odd CW
-const uint8_t* evenCw = payload.data();
-const uint8_t* oddCw = payload.data() + 8;
-if (callbacks_.onControlWord) {
-callbacks_.onControlWord(0, 0, evenCw, 8); // Even
-callbacks_.onControlWord(0, 1, oddCw, 8);  // Odd
-}
-}
-// Keepalive every 25 seconds to maintain router NAT state
-auto now = std::chrono::steady_clock::now();
-if (std::chrono::duration_caststd::chrono::seconds(now - lastKeepalive).count() >= 25) {
-uint8_t ping[3] = { 0x00, 0x01, 0x00 };
-writeFull(socketFd, ping, 3);
-lastKeepalive = now;
-}
-}
-// Disconnected
-{
-std::lock_guardstd::mutex lock(socketMutex_);
-if (activeSocketFd_ >= 0) {
-#ifdef WIN32
-closesocket(activeSocketFd);
-#else
-close(activeSocketFd_);
-#endif
-activeSocketFd_ = -1;
-}
-connected_ = false;
-}
-if (callbacks_.onConnectionChanged) {
-callbacks_.onConnectionChanged(false);
-}
-if (running_.load()) {
-std::this_thread::sleep_for(std::chrono::milliseconds(config_.reconnectIntervalMs));
-}
-}
-}
-bool NewcamdClient::testConnection(
-const std::string& host,
-uint16_t port,
-const std::string& user,
-const std::string& password,
-const std::vector<uint8_t>& desKey,
-int timeoutMs,
-std::string& outError
-) {
-NewcamdConfig cfg;
-cfg.host = host;
-cfg.port = port;
-cfg.user = user;
-cfg.password = password;
-cfg.desKey = desKey;
-cfg.connectTimeoutSec = std::max(1, timeoutMs / 1000);
-NewcamdCallbacks cbs;
-NewcamdClient client(cfg, cbs);
-int socketFd = -1;
-bool ok = client.connectAndLogin(socketFd);
-if (socketFd >= 0) {
+    while (running_.load()) {
+        int socketFd = -1;
+        BRIDGE_LOGI("Newcamd: Connecting to %s:%u...", config_.host.c_str(), config_.port);
+
+        if (!connectAndLogin(socketFd)) {
+            if (socketFd >= 0) {
 #ifdef _WIN32
-closesocket(socketFd);
+                closesocket(socketFd);
 #else
-close(socketFd);
+                close(socketFd);
 #endif
+            }
+            if (callbacks_.onError) {
+                callbacks_.onError("Connection or authentication failed");
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(config_.reconnectIntervalMs));
+            continue;
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(socketMutex_);
+            activeSocketFd_ = socketFd;
+            connected_ = true;
+        }
+
+        if (callbacks_.onConnectionChanged) {
+            callbacks_.onConnectionChanged(true);
+        }
+
+        auto lastKeepalive = std::chrono::steady_clock::now();
+        while (running_.load() && connected_.load()) {
+            uint8_t header[3];
+            if (!readFull(socketFd, header, 3)) {
+                BRIDGE_LOGW("Newcamd: Socket connection lost");
+                break;
+            }
+
+            size_t payloadLen = (((size_t)header[0]) << 8) | header[1];
+            if (payloadLen == 0 || payloadLen > 1024) {
+                BRIDGE_LOGW("Newcamd: Malformed packet length %zu", payloadLen);
+                break;
+            }
+
+            std::vector<uint8_t> payload(payloadLen - 1);
+            if (!readFull(socketFd, payload.data(), payload.size())) {
+                break;
+            }
+
+            for (size_t offset = 0; offset + 8 <= payload.size(); offset += 8) {
+                des3Crypt(&payload[offset], &payload[offset], sessionKey_, true);
+            }
+
+            uint8_t opcode = header[2];
+            if ((opcode == 0x80 || opcode == 0x81) && payload.size() >= 16) {
+                const uint8_t* evenCw = payload.data();
+                const uint8_t* oddCw = payload.data() + 8;
+
+                if (callbacks_.onControlWord) {
+                    callbacks_.onControlWord(0, 0, evenCw, 8);
+                    callbacks_.onControlWord(0, 1, oddCw, 8);
+                }
+            }
+
+            auto now = std::chrono::steady_clock::now();
+            if (std::chrono::duration_cast<std::chrono::seconds>(now - lastKeepalive).count() >= 25) {
+                uint8_t ping[3] = { 0x00, 0x01, 0x00 };
+                writeFull(socketFd, ping, 3);
+                lastKeepalive = now;
+            }
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(socketMutex_);
+            if (activeSocketFd_ >= 0) {
+#ifdef _WIN32
+                closesocket(activeSocketFd_);
+#else
+                close(activeSocketFd_);
+#endif
+                activeSocketFd_ = -1;
+            }
+            connected_ = false;
+        }
+
+        if (callbacks_.onConnectionChanged) {
+            callbacks_.onConnectionChanged(false);
+        }
+
+        if (running_.load()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(config_.reconnectIntervalMs));
+        }
+    }
 }
-if (!ok) {
-outError = "Newcamd: Connection refused or authentication failed";
+
+bool NewcamdClient::testConnection(
+    const std::string& host,
+    uint16_t port,
+    const std::string& user,
+    const std::string& password,
+    const std::vector<uint8_t>& desKey,
+    int timeoutMs,
+    std::string& outError
+) {
+    NewcamdConfig cfg;
+    cfg.host = host;
+    cfg.port = port;
+    cfg.user = user;
+    cfg.password = password;
+    cfg.desKey = desKey;
+    cfg.connectTimeoutSec = std::max(1, timeoutMs / 1000);
+
+    NewcamdCallbacks cbs;
+    NewcamdClient client(cfg, cbs);
+
+    int socketFd = -1;
+    bool ok = client.connectAndLogin(socketFd);
+    if (socketFd >= 0) {
+#ifdef _WIN32
+        closesocket(socketFd);
+#else
+        close(socketFd);
+#endif
+    }
+
+    if (!ok) {
+        outError = "Newcamd: Connection refused or authentication failed";
+    }
+    return ok;
 }
-return ok;
-}
+
 } // namespace oscam::newcamd
