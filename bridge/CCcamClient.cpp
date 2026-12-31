@@ -29,10 +29,6 @@ namespace oscam::cccam {
 
 namespace {
 
-// ===========================================================================
-// Self-Contained SHA-1 Implementation (RFC 3174 / FIPS 180-1)
-// ===========================================================================
-
 static inline uint32_t rotl32(uint32_t val, int bits) {
     return (val << bits) | (val >> (32 - bits));
 }
@@ -124,11 +120,6 @@ void CCcamClient::sha1(const uint8_t* data, size_t length, uint8_t outDigest[20]
         outDigest[i * 4 + 3] = static_cast<uint8_t>( state[i]        & 0xFF);
     }
 }
-
-// ===========================================================================
-// Self-Contained CCcam Stream Cipher Implementation (cc_crypt)
-// ===========================================================================
-
 void CCcamClient::ccInitCrypt(CcCryptBlock* block, const uint8_t* key, size_t keyLen) {
     if (!block || !key || keyLen == 0) return;
     for (int i = 0; i < 256; ++i) {
@@ -183,13 +174,8 @@ void CCcamClient::ccCwCrypt(uint8_t* cws, uint64_t nodeId, uint32_t cardId) {
     }
 }
 
-// ===========================================================================
-// CCcamClient Implementation
-// ===========================================================================
-
 CCcamClient::CCcamClient(CCcamConfig config, CCcamCallbacks callbacks)
     : config_(std::move(config)), callbacks_(std::move(callbacks)) {
-    // Generate a unique 8-byte client node ID
     std::mt19937_64 rng(static_cast<uint64_t>(std::chrono::high_resolution_clock::now().time_since_epoch().count()));
     uint64_t randId = rng();
     std::memcpy(clientNodeId_, &randId, 8);
@@ -267,7 +253,7 @@ bool CCcamClient::writeFull(int socketFd, const uint8_t* buffer, size_t count) {
 
 bool CCcamClient::sendMsg(int socketFd, uint8_t cmd, const uint8_t* payload, size_t payloadLen) {
     std::vector<uint8_t> netbuf(4 + payloadLen);
-    netbuf[0] = 0; // flag / index
+    netbuf[0] = 0;
     netbuf[1] = cmd;
     netbuf[2] = static_cast<uint8_t>((payloadLen >> 8) & 0xFF);
     netbuf[3] = static_cast<uint8_t>(payloadLen & 0xFF);
@@ -316,7 +302,6 @@ bool CCcamClient::connectAndLogin(int& socketFd) {
         return false;
     }
 
-    // Set non-blocking for connect timeout
 #ifdef _WIN32
     u_long mode = 1;
     ioctlsocket(fd, FIONBIO, &mode);
@@ -329,299 +314,318 @@ bool CCcamClient::connectAndLogin(int& socketFd) {
     freeaddrinfo(res);
 
     if (connRes < 0) {
+        fd_set wfds;
+        FD_ZERO(&wfds);
+        FD_SET(fd, &wfds);
+        struct timeval tv{};
+        tv.tv_sec = config_.connectTimeoutSec;
+        tv.tv_usec = 0;
 
-fd_set wfds;
-FD_ZERO(&wfds);
-FD_SET(fd, &wfds);
-struct timeval tv{};
-tv.tv_sec = config_.connectTimeoutSec;
-tv.tv_usec = 0;
-int sel = select(fd + 1, nullptr, &wfds, nullptr, &tv);
-if (sel <= 0) {
+        int sel = select(fd + 1, nullptr, &wfds, nullptr, &tv);
+        if (sel <= 0) {
 #ifdef _WIN32
-closesocket(fd);
+            closesocket(fd);
 #else
-close(fd);
+            close(fd);
 #endif
-return false;
-}
-}
-// Restore blocking
+            return false;
+        }
+    }
+
 #ifdef _WIN32
-mode = 0;
-ioctlsocket(fd, FIONBIO, &mode);
+    mode = 0;
+    ioctlsocket(fd, FIONBIO, &mode);
 #else
-fcntl(fd, F_SETFL, flags);
+    fcntl(fd, F_SETFL, flags);
 #endif
-// Disable Nagle's algorithm for low-latency Control Word delivery
-int nodelay = 1;
-setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
-int keepalive = 1;
-setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, reinterpret_cast<const char*>(&keepalive), sizeof(keepalive));
-// CCcam Handshake (strictly compliant with CCcam 2.x & OSCam module-cccam.c specification):
-// Step 1: Read 16-byte random seed from server
-uint8_t data[16];
-if (!readFull(fd, data, 16)) {
+
+    int nodelay = 1;
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
+    int keepalive = 1;
+    setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, reinterpret_cast<const char*>(&keepalive), sizeof(keepalive));
+
+    uint8_t data[16];
+    if (!readFull(fd, data, 16)) {
 #ifdef _WIN32
-closesocket(fd);
+        closesocket(fd);
 #else
-close(fd);
+        close(fd);
 #endif
-return false;
-}
-// Step 2: XOR init bytes with "CCcam"
-ccXor(data);
-// Step 3: SHA1(data) -> hash (20 bytes)
-uint8_t hash[20];
-sha1(data, 16, hash);
-// Step 4: Initialize cryptographic states (DECRYPT with hash then crypt data; ENCRYPT with data then crypt hash)
-ccInitCrypt(&recvBlock_, hash, 20);
-ccCrypt(&recvBlock_, data, 16, CcCryptMode::Decrypt);
-ccInitCrypt(&sendBlock_, data, 16);
-ccCrypt(&sendBlock_, hash, 20, CcCryptMode::Decrypt);
-// Step 5: Send encrypted hash (20 bytes) to server
-uint8_t sendHash[20];
-std::memcpy(sendHash, hash, 20);
-ccCrypt(&sendBlock_, sendHash, 20, CcCryptMode::Encrypt);
-if (!writeFull(fd, sendHash, 20)) {
+        return false;
+    }
+
+    ccXor(data);
+
+    uint8_t hash[20];
+    sha1(data, 16, hash);
+
+    ccInitCrypt(&recvBlock_, hash, 20);
+    ccCrypt(&recvBlock_, data, 16, CcCryptMode::Decrypt);
+    ccInitCrypt(&sendBlock_, data, 16);
+    ccCrypt(&sendBlock_, hash, 20, CcCryptMode::Decrypt);
+
+    uint8_t sendHash[20];
+    std::memcpy(sendHash, hash, 20);
+    ccCrypt(&sendBlock_, sendHash, 20, CcCryptMode::Encrypt);
+    if (!writeFull(fd, sendHash, 20)) {
 #ifdef _WIN32
-closesocket(fd);
+        closesocket(fd);
 #else
-close(fd);
+        close(fd);
 #endif
-return false;
-}
-// Step 6: Send username (20 bytes, 0-padded) encrypted
-uint8_t userBuf[20] = {0};
-std::memcpy(userBuf, config_.user.data(), std::min(config_.user.size(), size_t(20)));
-ccCrypt(&sendBlock_, userBuf, 20, CcCryptMode::Encrypt);
-if (!writeFull(fd, userBuf, 20)) {
+        return false;
+    }
+
+    uint8_t userBuf[20] = {0};
+    std::memcpy(userBuf, config_.user.data(), std::min(config_.user.size(), size_t(20)));
+    ccCrypt(&sendBlock_, userBuf, 20, CcCryptMode::Encrypt);
+    if (!writeFull(fd, userBuf, 20)) {
 #ifdef _WIN32
-closesocket(fd);
+        closesocket(fd);
 #else
-close(fd);
+        close(fd);
 #endif
-return false;
-}
-// Step 7: Password advancement & sending "CCcam\0" challenge
-// In CCcam protocol, the password encrypts through sendBlock_ to advance cipher state
-std::vector<uint8_t> pwdBuf(config_.password.begin(), config_.password.end());
-ccCrypt(&sendBlock_, pwdBuf.data(), pwdBuf.size(), CcCryptMode::Encrypt);
-uint8_t cccamMagic[6] = { 'C', 'C', 'c', 'a', 'm', '\0' };
-ccCrypt(&sendBlock_, cccamMagic, 6, CcCryptMode::Encrypt);
-if (!writeFull(fd, cccamMagic, 6)) {
+        return false;
+    }
+
+    std::vector<uint8_t> pwdBuf(config_.password.begin(), config_.password.end());
+    ccCrypt(&sendBlock_, pwdBuf.data(), pwdBuf.size(), CcCryptMode::Encrypt);
+
+    uint8_t cccamMagic[6] = { 'C', 'C', 'c', 'a', 'm', '\0' };
+    ccCrypt(&sendBlock_, cccamMagic, 6, CcCryptMode::Encrypt);
+    if (!writeFull(fd, cccamMagic, 6)) {
 #ifdef _WIN32
-closesocket(fd);
+        closesocket(fd);
 #else
-close(fd);
+        close(fd);
 #endif
-return false;
-}
-// Step 8: Read 20-byte server password ACK
-uint8_t srvAck[20];
-if (!readFull(fd, srvAck, 20)) {
+        return false;
+    }
+
+    uint8_t srvAck[20];
+    if (!readFull(fd, srvAck, 20)) {
 #ifdef _WIN32
-closesocket(fd);
+        closesocket(fd);
 #else
-close(fd);
+        close(fd);
 #endif
-return false;
-}
-ccCrypt(&recvBlock_, srvAck, 20, CcCryptMode::Decrypt);
-if (std::memcmp(srvAck, "CCcam\0", 6) != 0 && std::memcmp(srvAck, "CCcam", 5) != 0) {
-BRIDGE_LOGE("CCcam: Authentication rejected by server (invalid username/password)");
+        return false;
+    }
+
+    ccCrypt(&recvBlock_, srvAck, 20, CcCryptMode::Decrypt);
+    if (std::memcmp(srvAck, "CCcam\0", 6) != 0 && std::memcmp(srvAck, "CCcam", 5) != 0) {
+        BRIDGE_LOGE("CCcam: Authentication rejected by server (invalid username/password)");
 #ifdef _WIN32
-closesocket(fd);
+        closesocket(fd);
 #else
-close(fd);
+        close(fd);
 #endif
-return false;
-}
-// Step 9: Send client data (MSG_CLI_DATA = 0x00, size = 93 bytes)
-const size_t cliDataSize = 20 + 8 + 1 + 32 + 32;
-uint8_t cliData[cliDataSize] = {0};
-std::memcpy(cliData, config_.user.data(), std::min(config_.user.size(), size_t(20)));
-std::memcpy(cliData + 20, clientNodeId_, 8);
-cliData[28] = config_.wantEmu; // 0 = standard, 1 = want EMU
-std::string ver = config_.version.empty() ? "2.3.0" : config_.version;
-std::string bld = config_.build.empty() ? "3367" : config_.build;
-std::memcpy(cliData + 29, ver.data(), std::min(ver.size(), size_t(31)));
-std::memcpy(cliData + 61, bld.data(), std::min(bld.size(), size_t(31)));
-if (!sendMsg(fd, 0x00, cliData, cliDataSize)) { // MSG_CLI_DATA
+        return false;
+    }
+    const size_t cliDataSize = 20 + 8 + 1 + 32 + 32;
+    uint8_t cliData[cliDataSize] = {0};
+    std::memcpy(cliData, config_.user.data(), std::min(config_.user.size(), size_t(20)));
+    std::memcpy(cliData + 20, clientNodeId_, 8);
+    cliData[28] = config_.wantEmu;
+    std::string ver = config_.version.empty() ? "2.3.0" : config_.version;
+    std::string bld = config_.build.empty() ? "3367" : config_.build;
+    std::memcpy(cliData + 29, ver.data(), std::min(ver.size(), size_t(31)));
+    std::memcpy(cliData + 61, bld.data(), std::min(bld.size(), size_t(31)));
+    if (!sendMsg(fd, 0x00, cliData, cliDataSize)) {
 #ifdef _WIN32
-closesocket(fd);
+        closesocket(fd);
 #else
-close(fd);
+        close(fd);
 #endif
-return false;
+        return false;
+    }
+
+    socketFd = fd;
+    return true;
 }
-socketFd = fd;
-return true;
-}
+
 bool CCcamClient::sendEcm(uint16_t serviceId, uint16_t caid, uint32_t providerId, const uint8_t* ecmData, size_t length) {
-if (!connected_.load() || length == 0 || length > 1024) {
-return false;
+    if (!connected_.load() || length == 0 || length > 1024) {
+        return false;
+    }
+
+    std::lock_guard<std::mutex> lock(socketMutex_);
+    if (activeSocketFd_ < 0) return false;
+
+    size_t payloadLen = 13 + length;
+    std::vector<uint8_t> frame(payloadLen, 0);
+
+    frame[0] = static_cast<uint8_t>((caid >> 8) & 0xFF);
+    frame[1] = static_cast<uint8_t>(caid & 0xFF);
+
+    frame[2] = static_cast<uint8_t>((providerId >> 24) & 0xFF);
+    frame[3] = static_cast<uint8_t>((providerId >> 16) & 0xFF);
+    frame[4] = static_cast<uint8_t>((providerId >>  8) & 0xFF);
+    frame[5] = static_cast<uint8_t>( providerId        & 0xFF);
+
+    frame[10] = static_cast<uint8_t>((serviceId >> 8) & 0xFF);
+    frame[11] = static_cast<uint8_t>(serviceId & 0xFF);
+
+    frame[12] = static_cast<uint8_t>(length & 0xFF);
+
+    std::memcpy(frame.data() + 13, ecmData, length);
+
+    return sendMsg(activeSocketFd_, 0x01, frame.data(), frame.size());
 }
-std::lock_guardstd::mutex lock(socketMutex_);
-if (activeSocketFd_ < 0) return false;
-// CCcam ECM payload:
-// [caid: 2B] + [providerId: 4B] + [cardId: 4B] + [serviceId: 2B] + [ecmlen: 1B] + [ecmData]
-size_t payloadLen = 13 + length;
-std::vector<uint8_t> frame(payloadLen, 0);
-frame[0] = static_cast<uint8_t>((caid >> 8) & 0xFF);
-frame[1] = static_cast<uint8_t>(caid & 0xFF);
-frame[2] = static_cast<uint8_t>((providerId >> 24) & 0xFF);
-frame[3] = static_cast<uint8_t>((providerId >> 16) & 0xFF);
-frame[4] = static_cast<uint8_t>((providerId >>  8) & 0xFF);
-frame[5] = static_cast<uint8_t>( providerId        & 0xFF);
-// cardId [6..9] = 0 (default share card)
-frame[10] = static_cast<uint8_t>((serviceId >> 8) & 0xFF);
-frame[11] = static_cast<uint8_t>(serviceId & 0xFF);
-frame[12] = static_cast<uint8_t>(length & 0xFF);
-std::memcpy(frame.data() + 13, ecmData, length);
-return sendMsg(activeSocketFd_, 0x01, frame.data(), frame.size()); // MSG_CW_ECM = 0x01
-}
+
 void CCcamClient::workerLoop() {
-auto lastKeepalive = std::chrono::steady_clock::now();
-while (running_.load()) {
-int socketFd = -1;
-BRIDGE_LOGI("CCcamClient: Connecting to %s:%u...", config_.host.c_str(), config_.port);
-if (!connectAndLogin(socketFd)) {
-if (callbacks_.onError) {
-callbacks_.onError("CCcam: Connection or authentication failed");
-}
-std::this_thread::sleep_for(std::chrono::milliseconds(config_.reconnectIntervalMs));
-continue;
-}
-{
-std::lock_guardstd::mutex lock(socketMutex_);
-activeSocketFd_ = socketFd;
-connected_ = true;
-}
-BRIDGE_LOGI("CCcamClient: Connected and authenticated with server %s:%u",
-config_.host.c_str(), config_.port);
-if (callbacks_.onConnectionChanged) {
-callbacks_.onConnectionChanged(true);
-}
-if (callbacks_.onLoginSuccess) {
-callbacks_.onLoginSuccess(serverNodeId_, 8);
-}
-lastKeepalive = std::chrono::steady_clock::now();
-// Message receive loop
-while (running_.load() && connected_.load()) {
-uint8_t opcode = 0;
-std::vector<uint8_t> payload;
-if (!recvMsg(socketFd, opcode, payload)) {
-break;
-}
-// Opcode 0x01: MSG_CW_ECM response (Control Word payload)
-if (opcode == 0x01 && payload.size() >= 16) {
-// Check if payload is all zeros (ECM rejected / not found by server)
-bool isAllZero = true;
-for (size_t i = 0; i < 16; ++i) {
-if (payload[i] != 0) {
-isAllZero = false;
-break;
-}
-}
-if (isAllZero) {
-BRIDGE_LOGD("CCcamClient: Received null CW from server (service not decoded or rejected)");
-continue;
-}
-// DVB-CSA Checksum verification lambda:
-// cw[3] = (cw[0]+cw[1]+cw[2]) & 0xFF; cw[7] = (cw[4]+cw[5]+cw[6]) & 0xFF
-auto isDvbChecksumOk = [](const uint8_t* cw) -> bool {
-return (cw[3] == static_cast<uint8_t>((cw[0] + cw[1] + cw[2]) & 0xFF)) &&
-(cw[7] == static_cast<uint8_t>((cw[4] + cw[5] + cw[6]) & 0xFF));
-};
-// If server returned plain CWs that already satisfy DVB-CSA checksums,
-// we do not re-crypt with node ID.
-bool directValid = isDvbChecksumOk(payload.data()) && isDvbChecksumOk(payload.data() + 8);
-if (!directValid) {
-// Try node ID decoding
-uint8_t decodedCw[16];
-std::memcpy(decodedCw, payload.data(), 16);
-uint64_t nodeId64 = 0;
-for (int i = 0; i < 8; ++i) {
-nodeId64 = (nodeId64 << 8) | clientNodeId_[i];
-}
-ccCwCrypt(decodedCw, nodeId64, 0);
-if (isDvbChecksumOk(decodedCw) || isDvbChecksumOk(decodedCw + 8)) {
-std::memcpy(payload.data(), decodedCw, 16);
-}
-}
-const uint8_t* evenCw = payload.data();
-const uint8_t* oddCw  = payload.data() + 8;
-if (callbacks_.onControlWord) {
-callbacks_.onControlWord(0, 0, evenCw, 8); // Even CW
-callbacks_.onControlWord(0, 1, oddCw, 8);  // Odd CW
-}
-} else if (opcode == 0x08 && payload.size() >= 8) { // MSG_SRV_DATA
-std::memcpy(serverNodeId_, payload.data(), 8);
-} else if (opcode == 0x06) { // MSG_KEEPALIVE
-// ACK keepalive
-sendMsg(socketFd, 0x06, nullptr, 0);
-}
-// Periodic client keepalive every 25 seconds (MSG_KEEPALIVE = 0x06) to maintain NAT mapping
-auto now = std::chrono::steady_clock::now();
-if (std::chrono::duration_caststd::chrono::seconds(now - lastKeepalive).count() >= 25) {
-sendMsg(socketFd, 0x06, nullptr, 0);
-lastKeepalive = now;
-}
-}
-// Clean up disconnected socket
-{
-std::lock_guardstd::mutex lock(socketMutex_);
-if (activeSocketFd_ >= 0) {
-#ifdef WIN32
-closesocket(activeSocketFd);
-#else
-close(activeSocketFd_);
-#endif
-activeSocketFd_ = -1;
-}
-connected_ = false;
-}
-if (callbacks_.onConnectionChanged) {
-callbacks_.onConnectionChanged(false);
-}
-if (running_.load()) {
-std::this_thread::sleep_for(std::chrono::milliseconds(config_.reconnectIntervalMs));
-}
-}
-}
-bool CCcamClient::testConnection(
-const std::string& host,
-uint16_t port,
-const std::string& user,
-const std::string& password,
-const std::string& version,
-const std::string& build,
-int timeoutMs,
-std::string& outError
-) {
-CCcamConfig cfg;
-cfg.host = host;
-cfg.port = port;
-cfg.user = user;
-cfg.password = password;
-cfg.version = version.empty() ? "2.3.0" : version;
-cfg.build = build.empty() ? "3367" : build;
-cfg.connectTimeoutSec = std::max(1, timeoutMs / 1000);
-CCcamCallbacks cbs;
-CCcamClient client(cfg, cbs);
-int socketFd = -1;
-bool ok = client.connectAndLogin(socketFd);
-if (socketFd >= 0) {
+    auto lastKeepalive = std::chrono::steady_clock::now();
+
+    while (running_.load()) {
+        int socketFd = -1;
+        BRIDGE_LOGI("CCcamClient: Connecting to %s:%u...", config_.host.c_str(), config_.port);
+
+        if (!connectAndLogin(socketFd)) {
+            if (callbacks_.onError) {
+                callbacks_.onError("CCcam: Connection or authentication failed");
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(config_.reconnectIntervalMs));
+            continue;
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(socketMutex_);
+            activeSocketFd_ = socketFd;
+            connected_ = true;
+        }
+
+        BRIDGE_LOGI("CCcamClient: Connected and authenticated with server %s:%u",
+                    config_.host.c_str(), config_.port);
+
+        if (callbacks_.onConnectionChanged) {
+            callbacks_.onConnectionChanged(true);
+        }
+        if (callbacks_.onLoginSuccess) {
+            callbacks_.onLoginSuccess(serverNodeId_, 8);
+        }
+
+        lastKeepalive = std::chrono::steady_clock::now();
+
+        while (running_.load() && connected_.load()) {
+            uint8_t opcode = 0;
+            std::vector<uint8_t> payload;
+            if (!recvMsg(socketFd, opcode, payload)) {
+                break;
+            }
+
+            if (opcode == 0x01 && payload.size() >= 16) {
+                bool isAllZero = true;
+                for (size_t i = 0; i < 16; ++i) {
+                    if (payload[i] != 0) {
+                        isAllZero = false;
+                        break;
+                    }
+                }
+                if (isAllZero) {
+                    BRIDGE_LOGD("CCcamClient: Received null CW from server (service not decoded or rejected)");
+                    continue;
+                }
+
+                auto isDvbChecksumOk = [](const uint8_t* cw) -> bool {
+                    return (cw[3] == static_cast<uint8_t>((cw[0] + cw[1] + cw[2]) & 0xFF)) &&
+                           (cw[7] == static_cast<uint8_t>((cw[4] + cw[5] + cw[6]) & 0xFF));
+                };
+
+                bool directValid = isDvbChecksumOk(payload.data()) && isDvbChecksumOk(payload.data() + 8);
+                if (!directValid) {
+                    uint8_t decodedCw[16];
+                    std::memcpy(decodedCw, payload.data(), 16);
+                    uint64_t nodeId64 = 0;
+                    for (int i = 0; i < 8; ++i) {
+                        nodeId64 = (nodeId64 << 8) | clientNodeId_[i];
+                    }
+                    ccCwCrypt(decodedCw, nodeId64, 0);
+
+                    if (isDvbChecksumOk(decodedCw) || isDvbChecksumOk(decodedCw + 8)) {
+                        std::memcpy(payload.data(), decodedCw, 16);
+                    }
+                }
+
+                const uint8_t* evenCw = payload.data();
+                const uint8_t* oddCw  = payload.data() + 8;
+
+                if (callbacks_.onControlWord) {
+                    callbacks_.onControlWord(0, 0, evenCw, 8);
+                    callbacks_.onControlWord(0, 1, oddCw, 8);
+                }
+            } else if (opcode == 0x08 && payload.size() >= 8) {
+                std::memcpy(serverNodeId_, payload.data(), 8);
+            } else if (opcode == 0x06) {
+                sendMsg(socketFd, 0x06, nullptr, 0);
+            }
+
+            auto now = std::chrono::steady_clock::now();
+            if (std::chrono::duration_cast<std::chrono::seconds>(now - lastKeepalive).count() >= 25) {
+                sendMsg(socketFd, 0x06, nullptr, 0);
+                lastKeepalive = now;
+            }
+        }
+
+        {
+            std::lock_guard<std::mutex> lock(socketMutex_);
+            if (activeSocketFd_ >= 0) {
 #ifdef _WIN32
-closesocket(socketFd);
+                closesocket(activeSocketFd_);
 #else
-close(socketFd);
+                close(activeSocketFd_);
 #endif
+                activeSocketFd_ = -1;
+            }
+            connected_ = false;
+        }
+
+        if (callbacks_.onConnectionChanged) {
+            callbacks_.onConnectionChanged(false);
+        }
+
+        if (running_.load()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(config_.reconnectIntervalMs));
+        }
+    }
 }
-if (!ok) {
-outError = "CCcam: Connection refused or authentication failed (check host, port, user, password and version)";
+
+bool CCcamClient::testConnection(
+    const std::string& host,
+    uint16_t port,
+    const std::string& user,
+    const std::string& password,
+    const std::string& version,
+    const std::string& build,
+    int timeoutMs,
+    std::string& outError
+) {
+    CCcamConfig cfg;
+    cfg.host = host;
+    cfg.port = port;
+    cfg.user = user;
+    cfg.password = password;
+    cfg.version = version.empty() ? "2.3.0" : version;
+    cfg.build = build.empty() ? "3367" : build;
+    cfg.connectTimeoutSec = std::max(1, timeoutMs / 1000);
+
+    CCcamCallbacks cbs;
+    CCcamClient client(cfg, cbs);
+
+    int socketFd = -1;
+    bool ok = client.connectAndLogin(socketFd);
+    if (socketFd >= 0) {
+#ifdef _WIN32
+        closesocket(socketFd);
+#else
+        close(socketFd);
+#endif
+    }
+
+    if (!ok) {
+        outError = "CCcam: Connection refused or authentication failed (check host, port, user, password and version)";
+    }
+    return ok;
 }
-return ok;
-}
+
 } // namespace oscam::cccam
+
